@@ -87,8 +87,11 @@ function cardValue(page: Page, label: RegExp) {
     .locator(".card-value");
 }
 
+// The resource table is the one with an "ID" column. The storage, IAM and log tables do not have one.
 function tableRows(page: Page) {
-  return page.locator("table tbody tr");
+  return page
+    .locator("table", { has: page.getByRole("columnheader", { name: "ID", exact: true }) })
+    .locator("tbody tr");
 }
 
 function matchesSearch(r: ApiResource, q: string) {
