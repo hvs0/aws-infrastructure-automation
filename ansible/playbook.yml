@@ -1,4 +1,4 @@
----
+﻿---
 # Configure the Terraform-created EC2 instance and run orders-api from ECR.
 # Secrets come from the control node's environment, never from files in git.
 - name: Deploy orders-api to EC2
@@ -7,7 +7,7 @@
   vars:
     aws_region: ap-southeast-1
     ecr_registry: "049404128526.dkr.ecr.ap-southeast-1.amazonaws.com"
-    image: "{{ ecr_registry }}/orders-api:ec2-1.0.0"
+    image: "{{ ecr_registry }}/orders-api:ec2-1.0.1"
     container_name: orders-api
     database_url: "{{ lookup('env', 'DATABASE_URL') }}"
 

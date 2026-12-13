@@ -1,7 +1,3 @@
-data "aws_availability_zones" "available" {
-  state = "available"
-}
-
 # ---------- Network ----------
 
 resource "aws_vpc" "main" {
@@ -19,9 +15,10 @@ resource "aws_internet_gateway" "main" {
 }
 
 resource "aws_subnet" "public" {
+  #checkov:skip=CKV_AWS_130:Public subnet by design. The instance serves a public demo over HTTP on port 80
   vpc_id                  = aws_vpc.main.id
   cidr_block              = "10.20.1.0/24"
-  availability_zone       = data.aws_availability_zones.available.names[0]
+  availability_zone       = "${var.region}a"
   map_public_ip_on_launch = true
 
   tags = { Name = "${var.name}-public-a" }
@@ -43,13 +40,19 @@ resource "aws_route_table_association" "public" {
   route_table_id = aws_route_table.public.id
 }
 
+# Lock down the default security group so nothing uses it by accident.
+resource "aws_default_security_group" "locked" {
+  vpc_id = aws_vpc.main.id
+}
+
 resource "aws_security_group" "app" {
+  #checkov:skip=CKV_AWS_260:Public HTTP on port 80 is the point of the demo. The API is the only service listening there
   name        = "${var.name}-app"
   description = "SSH from admin CIDR only; HTTP from anywhere"
   vpc_id      = aws_vpc.main.id
 
   ingress {
-    description = "SSH from admin"
+    description = "SSH from admin CIDR"
     from_port   = 22
     to_port     = 22
     protocol    = "tcp"
@@ -57,7 +60,17 @@ resource "aws_security_group" "app" {
   }
 
   ingress {
-    description = "HTTP to orders-api"
+    description = "HTTP to orders-api (public demo)"
+    from_port   = 80
+    to_port     = 80
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  # Egress is limited to what the instance needs: apt and the AWS CLI bundle (HTTP/HTTPS),
+  # DNS, ECR image pulls (HTTPS), and Neon Postgres (5432).
+  egress {
+    description = "HTTP for apt"
     from_port   = 80
     to_port     = 80
     protocol    = "tcp"
@@ -65,13 +78,85 @@ resource "aws_security_group" "app" {
   }
 
   egress {
-    from_port   = 0
-    to_port     = 0
-    protocol    = "-1"
+    description = "HTTPS for ECR, AWS CLI bundle and Docker Hub"
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  egress {
+    description = "DNS (UDP)"
+    from_port   = 53
+    to_port     = 53
+    protocol    = "udp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  egress {
+    description = "DNS (TCP)"
+    from_port   = 53
+    to_port     = 53
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  egress {
+    description = "Postgres to Neon"
+    from_port   = 5432
+    to_port     = 5432
+    protocol    = "tcp"
     cidr_blocks = ["0.0.0.0/0"]
   }
 
   tags = { Name = "${var.name}-app-sg" }
+}
+
+# ---------- VPC flow logs (CloudWatch Logs free tier covers this low volume) ----------
+
+resource "aws_cloudwatch_log_group" "flow" {
+  #checkov:skip=CKV_AWS_158:Log group uses the default CloudWatch encryption. A KMS key adds monthly cost outside the free tier
+  name              = "/${var.name}/vpc-flow-logs"
+  retention_in_days = 365
+}
+
+data "aws_iam_policy_document" "flow_trust" {
+  statement {
+    actions = ["sts:AssumeRole"]
+    principals {
+      type        = "Service"
+      identifiers = ["vpc-flow-logs.amazonaws.com"]
+    }
+  }
+}
+
+resource "aws_iam_role" "flow" {
+  name               = "${var.name}-vpc-flow"
+  assume_role_policy = data.aws_iam_policy_document.flow_trust.json
+}
+
+data "aws_iam_policy_document" "flow_write" {
+  statement {
+    actions = [
+      "logs:CreateLogStream",
+      "logs:PutLogEvents",
+      "logs:DescribeLogStreams",
+    ]
+    resources = ["${aws_cloudwatch_log_group.flow.arn}:*"]
+  }
+}
+
+resource "aws_iam_role_policy" "flow" {
+  name   = "write-flow-logs"
+  role   = aws_iam_role.flow.id
+  policy = data.aws_iam_policy_document.flow_write.json
+}
+
+resource "aws_flow_log" "vpc" {
+  vpc_id          = aws_vpc.main.id
+  traffic_type    = "ALL"
+  iam_role_arn    = aws_iam_role.flow.arn
+  log_destination = aws_cloudwatch_log_group.flow.arn
 }
 
 # ---------- Identity for the instance (pull images from ECR, no static keys) ----------
@@ -134,6 +219,8 @@ resource "local_sensitive_file" "ssh_private_key" {
 }
 
 resource "aws_instance" "app" {
+  #checkov:skip=CKV_AWS_126:Detailed CloudWatch monitoring costs extra. Basic (free) metrics are used; the SRE project covers app-level metrics
+  #checkov:skip=CKV_AWS_135:T3 instances are EBS-optimized by default. Setting this flag would force instance replacement
   ami                    = data.aws_ami.ubuntu.id
   instance_type          = var.instance_type
   subnet_id              = aws_subnet.public.id
@@ -159,8 +246,9 @@ resource "aws_instance" "app" {
 # ---------- Registry (existing repo, adopted into Terraform via import) ----------
 
 resource "aws_ecr_repository" "orders" {
+  #checkov:skip=CKV_AWS_136:Default AES-256 encryption at rest is used. A customer-managed KMS key costs money and is outside the free tier
   name                 = var.ecr_repository_name
-  image_tag_mutability = "MUTABLE"
+  image_tag_mutability = "IMMUTABLE"
 
   image_scanning_configuration {
     scan_on_push = true
