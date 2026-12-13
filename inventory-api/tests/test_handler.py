@@ -302,3 +302,48 @@ def test_redact_removes_secret_keys_and_embedded_credentials():
     assert out["status"] == "ok"
     assert out["apiToken"] == "[redacted]"
     assert out["nested"][0]["client_secret"] == "[redacted]"
+
+
+# ---------- Pagination, error paths ----------
+
+def test_lambda_listing_follows_every_page(stubbers):
+    # Two pages of functions. Only the first page used to be read, so the second page went missing.
+    stubbers["ec2"].add_response("describe_vpcs", {"Vpcs": []})
+    stubbers["ec2"].add_response("describe_subnets", {"Subnets": []})
+    stubbers["ec2"].add_response("describe_instances", {"Reservations": []})
+    stubbers["ec2"].add_response("describe_security_groups", {"SecurityGroups": []})
+    stubbers["ecr"].add_response("describe_repositories", {"repositories": []})
+    stubbers["lambda"].add_response("list_functions", {
+        "Functions": [{"FunctionName": "fn-page-1", "Runtime": "python3.12", "MemorySize": 128}],
+        "NextMarker": "page-2",
+    })
+    stubbers["lambda"].add_response("list_functions", {
+        "Functions": [{"FunctionName": "fn-page-2", "Runtime": "python3.12", "MemorySize": 256}],
+    })
+    stubbers["apigw"].add_response("get_apis", {"Items": []})
+    stubbers["tagging"].add_response("get_resources", {"ResourceTagMappingList": []})
+    stubbers["s3"].add_response("list_buckets", {"Buckets": [], "Owner": {"ID": "owner-id"}})
+    stubbers["tagging"].add_response("get_resources", {"ResourceTagMappingList": []})
+    stubbers["iam"].add_response("list_roles", {"Roles": [], "IsTruncated": False})
+    stubbers["logs"].add_response("describe_log_groups", {"logGroups": []})
+
+    body = body_of(handler.handler(event(), None))
+    names = sorted(r["name"] for r in body["resources"] if r["type"] == "lambda")
+    assert names == ["fn-page-1", "fn-page-2"]
+    assert body["counts"]["lambda"] == 2
+
+
+def test_aws_failure_on_inventory_returns_502(stubbers):
+    stubbers["ec2"].add_client_error("describe_vpcs", service_error_code="UnauthorizedOperation",
+                                     service_message="denied", http_status_code=403)
+    response = handler.handler(event(), None)
+    assert response["statusCode"] == 502
+    assert body_of(response) == {"error": "AWS query failed: UnauthorizedOperation"}
+
+
+def test_report_read_error_other_than_missing_returns_502(stubbers):
+    stubbers["s3"].add_client_error("get_object", service_error_code="AccessDenied",
+                                    service_message="denied", http_status_code=403)
+    response = handler.handler(event(path="/ansible"), None)
+    assert response["statusCode"] == 502
+    assert body_of(response) == {"error": "report read failed: AccessDenied"}

@@ -4,7 +4,7 @@ CORS is set once, on the Lambda function URL. Adding it here too would send dupl
 
 Only Describe, List and Get calls are made, plus GetObject on two report prefixes (see terraform/inventory.tf).
 Nothing here creates, changes or deletes resources. Non-GET methods return 405.
-The response schema is documented in inventory-api/SCHEMA.md.
+The response schema is documented in docs/ARCHITECTURE.md.
 """
 
 import json
@@ -43,6 +43,12 @@ _SENSITIVE_KEY = re.compile(r"(password|passwd|secret|token|key|credential|dsn|u
 _URL_WITH_CREDENTIALS = re.compile(r"[a-z][a-z0-9+.\-]*://[^\s/:@]+:[^\s/@]+@", re.I)
 
 
+def _all_items(client, operation, result_key, **kwargs):
+    """Follow every page of a list call. Without this, accounts with more than one page are silently truncated."""
+    paginator = client.get_paginator(operation)
+    return [item for page in paginator.paginate(**kwargs) for item in page.get(result_key, [])]
+
+
 def _tags(items):
     return {t["Key"]: t["Value"] for t in items or []}
 
@@ -53,6 +59,13 @@ def _managed(tags):
 
 def _name(tags, fallback):
     return tags.get("Name", fallback)
+
+
+def _error_name(exc):
+    """Short AWS error code for ClientError, else the exception class name. Never the message."""
+    if isinstance(exc, ClientError):
+        return exc.response.get("Error", {}).get("Code", "ClientError")
+    return exc.__class__.__name__
 
 
 def _json(status, body):
@@ -76,7 +89,7 @@ def redact(value, key=""):
 
 def collect_vpcs():
     out = []
-    for v in ec2.describe_vpcs()["Vpcs"]:
+    for v in _all_items(ec2, "describe_vpcs", "Vpcs"):
         tags = _tags(v.get("Tags"))
         out.append({
             "type": "vpc",
@@ -92,7 +105,7 @@ def collect_vpcs():
 
 def collect_subnets():
     out = []
-    for s in ec2.describe_subnets()["Subnets"]:
+    for s in _all_items(ec2, "describe_subnets", "Subnets"):
         tags = _tags(s.get("Tags"))
         out.append({
             "type": "subnet",
@@ -108,7 +121,7 @@ def collect_subnets():
 
 def collect_instances():
     out = []
-    for res in ec2.describe_instances()["Reservations"]:
+    for res in _all_items(ec2, "describe_instances", "Reservations"):
         for i in res["Instances"]:
             tags = _tags(i.get("Tags"))
             out.append({
@@ -127,7 +140,7 @@ def collect_instances():
 
 def collect_security_groups():
     out = []
-    for g in ec2.describe_security_groups()["SecurityGroups"]:
+    for g in _all_items(ec2, "describe_security_groups", "SecurityGroups"):
         tags = _tags(g.get("Tags"))
         out.append({
             "type": "security-group",
@@ -143,21 +156,21 @@ def collect_security_groups():
 
 def collect_ecr():
     out = []
-    for r in ecr.describe_repositories()["repositories"]:
+    for r in _all_items(ecr, "describe_repositories", "repositories"):
         out.append({
             "type": "ecr",
             "id": r["repositoryName"],
             "name": r["repositoryName"],
             "detail": f'immutable tags: {r["imageTagMutability"] == "IMMUTABLE"}, scan on push: {r["imageScanningConfiguration"]["scanOnPush"]}',
             "state": "active",
-            "managedByTerraform": None,  # tags are read separately below
+            "managedByTerraform": None,  # tags are not read for this type, so the status is unknown
         })
     return out
 
 
 def collect_lambdas():
     out = []
-    for fn in lambda_client.list_functions()["Functions"]:
+    for fn in _all_items(lambda_client, "list_functions", "Functions"):
         out.append({
             "type": "lambda",
             "id": fn["FunctionName"],
@@ -171,7 +184,7 @@ def collect_lambdas():
 
 def collect_http_apis():
     out = []
-    for api in apigw.get_apis()["Items"]:
+    for api in _all_items(apigw, "get_apis", "Items"):
         out.append({
             "type": "http-api",
             "id": api["ApiId"],
@@ -282,9 +295,9 @@ def _section(name, collector, errors):
     try:
         return collector()
     except ClientError as exc:
-        errors[name] = exc.response.get("Error", {}).get("Code", "ClientError")
-    except Exception as exc:  # noqa: BLE001 - report the class name only, never the message
-        errors[name] = exc.__class__.__name__
+        errors[name] = _error_name(exc)
+    except Exception as exc:  # noqa: BLE001 - report the error name only, never the message
+        errors[name] = _error_name(exc)
     return []
 
 
@@ -335,13 +348,13 @@ def handler(event, context):
         try:
             return _json(200, ansible_report())
         except Exception as exc:  # noqa: BLE001
-            return _json(502, {"error": f"report read failed: {exc.__class__.__name__}"})
+            return _json(502, {"error": f"report read failed: {_error_name(exc)}"})
 
     if path == "/terraform":
         try:
             return _json(200, terraform_report())
         except Exception as exc:  # noqa: BLE001
-            return _json(502, {"error": f"report read failed: {exc.__class__.__name__}"})
+            return _json(502, {"error": f"report read failed: {_error_name(exc)}"})
 
     if path != "/inventory":
         return _json(404, {"error": "not found"})
@@ -357,7 +370,7 @@ def handler(event, context):
             + collect_http_apis()
         )
     except Exception as exc:  # surface AWS errors to the dashboard instead of a blank page
-        return _json(502, {"error": f"AWS query failed: {exc.__class__.__name__}"})
+        return _json(502, {"error": f"AWS query failed: {_error_name(exc)}"})
 
     section_errors = {}
     s3_buckets = _section("s3Buckets", collect_s3_buckets, section_errors)
