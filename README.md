@@ -1,5 +1,20 @@
 # aws-infrastructure-automation
 
+## Hosted dashboard
+
+- **Inventory dashboard:** https://aws-infra-dashboard.vercel.app (HTTP 200 on 14 Dec 2026). Read-only view of the AWS inventory from the inventory API.
+
+## What it does
+
+- Terraform builds the AWS network, EC2 host, ECR registry, S3 report bucket and the read-only inventory Lambda.
+- Ansible configures the EC2 host and runs the orders API container from ECR.
+- The inventory API (Python, AWS Lambda) and the React dashboard give a read-only view of the account.
+
+## Technologies
+
+Terraform (AWS provider ~> 5.0), Ansible, AWS (EC2, VPC, ECR, S3, Lambda, IAM, CloudWatch), Python, React, TypeScript, Vite, react-router-dom, TanStack Query, Vitest, Playwright, Checkov.
+
+
 Terraform builds the AWS network, compute and registry. Ansible configures the instance and runs the orders API container from ECR. Everything runs on free-tier resources in `ap-southeast-1`.
 
 ## What it creates
