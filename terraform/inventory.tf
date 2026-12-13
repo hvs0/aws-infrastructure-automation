@@ -46,8 +46,38 @@ resource "aws_iam_role_policy" "inventory_read" {
           "ecr:DescribeRepositories",
           "lambda:ListFunctions",
           "apigateway:GET",
+          "s3:ListAllMyBuckets",
+          "s3:GetBucketLocation",
+          "s3:GetBucketPublicAccessBlock",
+          "s3:GetBucketVersioning",
+          "iam:ListRoles",
+          "iam:ListAttachedRolePolicies",
+          "tag:GetResources",
+          "logs:DescribeLogGroups",
         ]
         Resource = "*"
+      },
+      {
+        # Read-only access to the two report prefixes written by Ansible and Terraform. Nothing else in the bucket.
+        Sid    = "ReadReportPrefixes"
+        Effect = "Allow"
+        Action = ["s3:GetObject"]
+        Resource = [
+          "${aws_s3_bucket.reports.arn}/ansible/*",
+          "${aws_s3_bucket.reports.arn}/terraform/*",
+        ]
+      },
+      {
+        # Without ListBucket, S3 answers a missing key with AccessDenied. This lets a missing report return NoSuchKey.
+        Sid      = "ListReportPrefixes"
+        Effect   = "Allow"
+        Action   = ["s3:ListBucket"]
+        Resource = aws_s3_bucket.reports.arn
+        Condition = {
+          StringLike = {
+            "s3:prefix" = ["ansible/*", "terraform/*"]
+          }
+        }
       },
       {
         # Failed invocations go to the dead-letter queue, and nothing else.
@@ -58,6 +88,40 @@ resource "aws_iam_role_policy" "inventory_read" {
       },
     ]
   })
+}
+
+# Private bucket for run records (Ansible) and plan summaries (Terraform). Not behind CloudFront.
+resource "aws_s3_bucket" "reports" {
+  #checkov:skip=CKV_AWS_18:Access logging needs a second bucket and adds storage and request cost. Objects are small JSON reports
+  #checkov:skip=CKV_AWS_144:Cross-region replication is not needed for small JSON report objects
+  #checkov:skip=CKV_AWS_145:Customer KMS key costs money outside the free tier. Bucket uses AES256 server-side encryption
+  #checkov:skip=CKV2_AWS_62:No event consumers. The inventory Lambda reads objects on demand
+  bucket = "${var.name}-reports-${data.aws_caller_identity.current.account_id}"
+}
+
+resource "aws_s3_bucket_public_access_block" "reports" {
+  bucket                  = aws_s3_bucket.reports.id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+resource "aws_s3_bucket_versioning" "reports" {
+  bucket = aws_s3_bucket.reports.id
+  versioning_configuration {
+    status = "Enabled"
+  }
+}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "reports" {
+  bucket = aws_s3_bucket.reports.id
+
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+  }
 }
 
 # Dead-letter queue for failed invocations (free tier covers SQS requests).
@@ -91,7 +155,7 @@ resource "aws_lambda_function" "inventory" {
   filename         = data.archive_file.inventory.output_path
   source_code_hash = data.archive_file.inventory.output_base64sha256
   memory_size      = 256
-  timeout          = 15
+  timeout          = 20
 
   tracing_config {
     mode = "Active"
@@ -103,7 +167,9 @@ resource "aws_lambda_function" "inventory" {
 
   environment {
     variables = {
-      PROJECT_TAG = "aws-infrastructure-automation"
+      PROJECT_TAG     = "aws-infrastructure-automation"
+      RESOURCE_PREFIX = var.name
+      REPORTS_BUCKET  = aws_s3_bucket.reports.id
     }
   }
 

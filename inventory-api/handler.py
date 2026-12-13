@@ -1,27 +1,46 @@
-"""Read-only inventory API for the AWS dashboard.`n`nCORS is set once, on the Lambda function URL. Adding it here too would send duplicate headers and the browser would block the response.
+"""Read-only inventory API for the AWS dashboard.
 
-Only Describe/List calls are made (see the IAM policy in terraform/inventory.tf).
-Nothing here creates, changes or deletes resources.
+CORS is set once, on the Lambda function URL. Adding it here too would send duplicate headers and the browser would block the response.
+
+Only Describe, List and Get calls are made, plus GetObject on two report prefixes (see terraform/inventory.tf).
+Nothing here creates, changes or deletes resources. Non-GET methods return 405.
+The response schema is documented in inventory-api/SCHEMA.md.
 """
 
 import json
 import os
+import re
 from datetime import datetime, timezone
 
 import boto3
+from botocore.exceptions import ClientError
 
 REGION = os.environ.get("AWS_REGION", "ap-southeast-1")
 PROJECT_TAG = os.environ.get("PROJECT_TAG", "aws-infrastructure-automation")
+RESOURCE_PREFIX = os.environ.get("RESOURCE_PREFIX", "orders-platform")
+REPORTS_BUCKET = os.environ.get("REPORTS_BUCKET", "")
+
+ANSIBLE_HISTORY_KEY = "ansible/history.json"
+TERRAFORM_LATEST_KEY = "terraform/latest.json"
 
 ec2 = boto3.client("ec2", region_name=REGION)
 ecr = boto3.client("ecr", region_name=REGION)
 lambda_client = boto3.client("lambda", region_name=REGION)
 apigw = boto3.client("apigatewayv2", region_name=REGION)
+s3 = boto3.client("s3", region_name=REGION)
+iam = boto3.client("iam", region_name=REGION)
+logs = boto3.client("logs", region_name=REGION)
+tagging = boto3.client("resourcegroupstaggingapi", region_name=REGION)
 
 CORS_HEADERS = {
     "Content-Type": "application/json",
     "Cache-Control": "max-age=30",
 }
+
+# Keys whose values are never returned, even if a report contains them.
+_SENSITIVE_KEY = re.compile(r"(password|passwd|secret|token|key|credential|dsn|url|uri|authorization)", re.I)
+# Connection strings with embedded credentials, e.g. postgres://user:pass@host.
+_URL_WITH_CREDENTIALS = re.compile(r"[a-z][a-z0-9+.\-]*://[^\s/:@]+:[^\s/@]+@", re.I)
 
 
 def _tags(items):
@@ -35,6 +54,25 @@ def _managed(tags):
 def _name(tags, fallback):
     return tags.get("Name", fallback)
 
+
+def _json(status, body):
+    return {"statusCode": status, "headers": CORS_HEADERS, "body": json.dumps(body)}
+
+
+def redact(value, key=""):
+    """Remove secret-looking values from report data before it leaves the API."""
+    if isinstance(value, dict):
+        return {k: redact(v, k) for k, v in value.items()}
+    if isinstance(value, list):
+        return [redact(v, key) for v in value]
+    if _SENSITIVE_KEY.search(str(key)) and value not in (None, ""):
+        return "[redacted]"
+    if isinstance(value, str) and _URL_WITH_CREDENTIALS.search(value):
+        return _URL_WITH_CREDENTIALS.sub("[redacted]@", value)
+    return value
+
+
+# ---------- Existing collectors (unchanged fields) ----------
 
 def collect_vpcs():
     out = []
@@ -145,6 +183,142 @@ def collect_http_apis():
     return out
 
 
+# ---------- New collectors: storage, IAM, logs ----------
+
+def _terraform_tagged_arns(resource_type):
+    """ARNs of resources of one type that carry ManagedBy=terraform (free tagging API)."""
+    arns = []
+    kwargs = {
+        "ResourceTypeFilters": [resource_type],
+        "TagFilters": [{"Key": "ManagedBy", "Values": ["terraform"]}],
+    }
+    while True:
+        page = tagging.get_resources(**kwargs)
+        arns.extend(item["ResourceARN"] for item in page.get("ResourceTagMappingList", []))
+        token = page.get("PaginationToken")
+        if not token:
+            return arns
+        kwargs["PaginationToken"] = token
+
+
+def _bucket_public_access(name):
+    try:
+        cfg = s3.get_public_access_block(Bucket=name)["PublicAccessBlockConfiguration"]
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "NoSuchPublicAccessBlockConfiguration":
+            return "not_configured"
+        raise
+    fully_blocked = all(cfg.get(k) for k in (
+        "BlockPublicAcls", "IgnorePublicAcls", "BlockPublicPolicy", "RestrictPublicBuckets"))
+    return "blocked" if fully_blocked else "partially_blocked"
+
+
+def collect_s3_buckets():
+    managed_names = {arn.split(":::", 1)[1] for arn in _terraform_tagged_arns("s3:bucket") if ":::" in arn}
+    out = []
+    for b in s3.list_buckets()["Buckets"]:
+        name = b["Name"]
+        if not (name.startswith(RESOURCE_PREFIX) or name in managed_names):
+            continue
+        location = s3.get_bucket_location(Bucket=name).get("LocationConstraint") or "us-east-1"
+        versioning = s3.get_bucket_versioning(Bucket=name).get("Status", "Disabled")
+        out.append({
+            "name": name,
+            "region": location,
+            "createdAt": b["CreationDate"].isoformat(),
+            "publicAccessBlock": _bucket_public_access(name),
+            "versioning": versioning,
+            "managedByTerraform": name in managed_names,
+        })
+    return out
+
+
+def collect_iam_roles():
+    managed_names = {arn.rsplit("/", 1)[-1] for arn in _terraform_tagged_arns("iam:role") if "/" in arn}
+    out = []
+    marker = None
+    while True:
+        kwargs = {"Marker": marker} if marker else {}
+        page = iam.list_roles(**kwargs)
+        for role in page["Roles"]:
+            name = role["RoleName"]
+            if not (name.startswith(RESOURCE_PREFIX) or name in managed_names):
+                continue
+            attached = iam.list_attached_role_policies(RoleName=name)["AttachedPolicies"]
+            out.append({
+                "name": name,
+                "arn": role["Arn"],
+                "createdAt": role["CreateDate"].isoformat(),
+                "attachedPolicies": [p["PolicyName"] for p in attached],
+                "managedByTerraform": name in managed_names,
+            })
+        if not page.get("IsTruncated"):
+            return out
+        marker = page["Marker"]
+
+
+def collect_log_groups():
+    out = []
+    kwargs = {}
+    while True:
+        page = logs.describe_log_groups(**kwargs)
+        for g in page.get("logGroups", []):
+            name = g["logGroupName"]
+            if RESOURCE_PREFIX not in name:
+                continue
+            out.append({
+                "name": name,
+                "retentionDays": g.get("retentionInDays"),  # absent means never expire
+                "storedBytes": g.get("storedBytes", 0),
+            })
+        token = page.get("nextToken")
+        if not token:
+            return out
+        kwargs["nextToken"] = token
+
+
+def _section(name, collector, errors):
+    """Run one optional collector. A failure is reported under sectionErrors and does not fail the response."""
+    try:
+        return collector()
+    except ClientError as exc:
+        errors[name] = exc.response.get("Error", {}).get("Code", "ClientError")
+    except Exception as exc:  # noqa: BLE001 - report the class name only, never the message
+        errors[name] = exc.__class__.__name__
+    return []
+
+
+# ---------- Report readers (S3 objects written by Ansible and Terraform) ----------
+
+def _read_report(key):
+    """Return the parsed JSON object, or None when it is absent. Other errors are raised."""
+    if not REPORTS_BUCKET:
+        return None
+    try:
+        obj = s3.get_object(Bucket=REPORTS_BUCKET, Key=key)
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") in ("NoSuchKey", "404"):
+            return None
+        raise
+    return json.loads(obj["Body"].read().decode("utf-8"))
+
+
+def ansible_report():
+    data = _read_report(ANSIBLE_HISTORY_KEY)
+    if not data or not data.get("runs"):
+        return {"runs": [], "status": "no_runs_recorded"}
+    return redact(data)
+
+
+def terraform_report():
+    data = _read_report(TERRAFORM_LATEST_KEY)
+    if not data:
+        return {"status": "not_recorded"}
+    return redact(data)
+
+
+# ---------- Routing ----------
+
 def handler(event, context):
     method = (event.get("requestContext", {}).get("http", {}).get("method") or "GET").upper()
     path = event.get("rawPath") or "/"
@@ -152,13 +326,25 @@ def handler(event, context):
     if method == "OPTIONS":
         return {"statusCode": 204, "headers": CORS_HEADERS, "body": ""}
     if method != "GET":
-        return {"statusCode": 405, "headers": CORS_HEADERS, "body": json.dumps({"error": "read-only API"})}
+        return _json(405, {"error": "read-only API"})
 
     if path == "/health":
-        return {"statusCode": 200, "headers": CORS_HEADERS, "body": json.dumps({"status": "ok"})}
+        return _json(200, {"status": "ok"})
+
+    if path == "/ansible":
+        try:
+            return _json(200, ansible_report())
+        except Exception as exc:  # noqa: BLE001
+            return _json(502, {"error": f"report read failed: {exc.__class__.__name__}"})
+
+    if path == "/terraform":
+        try:
+            return _json(200, terraform_report())
+        except Exception as exc:  # noqa: BLE001
+            return _json(502, {"error": f"report read failed: {exc.__class__.__name__}"})
 
     if path != "/inventory":
-        return {"statusCode": 404, "headers": CORS_HEADERS, "body": json.dumps({"error": "not found"})}
+        return _json(404, {"error": "not found"})
 
     try:
         resources = (
@@ -171,7 +357,12 @@ def handler(event, context):
             + collect_http_apis()
         )
     except Exception as exc:  # surface AWS errors to the dashboard instead of a blank page
-        return {"statusCode": 502, "headers": CORS_HEADERS, "body": json.dumps({"error": f"AWS query failed: {exc.__class__.__name__}"})}
+        return _json(502, {"error": f"AWS query failed: {exc.__class__.__name__}"})
+
+    section_errors = {}
+    s3_buckets = _section("s3Buckets", collect_s3_buckets, section_errors)
+    iam_roles = _section("iamRoles", collect_iam_roles, section_errors)
+    log_groups = _section("logGroups", collect_log_groups, section_errors)
 
     by_type = {}
     for r in resources:
@@ -192,5 +383,10 @@ def handler(event, context):
             "coverage": round(len(managed) / max(1, len(managed) + len(unmanaged)), 3),
         },
         "resources": resources,
+        # Added in schema 2. Existing fields above are unchanged.
+        "s3Buckets": s3_buckets,
+        "iamRoles": iam_roles,
+        "logGroups": log_groups,
+        "sectionErrors": section_errors,
     }
-    return {"statusCode": 200, "headers": CORS_HEADERS, "body": json.dumps(body)}
+    return _json(200, body)
