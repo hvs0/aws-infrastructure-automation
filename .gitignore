@@ -10,3 +10,9 @@ terraform/crash.log
 ansible/inventory.ini
 .env
 terraform/tfplan
+terraform/build/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.env.local
