@@ -217,7 +217,7 @@ test.describe("Terraform status", () => {
 
     await expect(cardValue(page, /^Managed by Terraform$/)).toHaveText(String(api.terraform.managed));
     await expect(cardValue(page, /^Not managed \(drift risk\)$/)).toHaveText(String(api.terraform.unmanaged));
-    await expect(cardValue(page, /^Type has no tags$/)).toHaveText(String(api.terraform.unknown));
+    await expect(cardValue(page, /^Type not checked for tags$/)).toHaveText(String(api.terraform.unknown));
     await expect(page.locator(".list li")).toHaveCount(api.terraform.unmanaged);
   });
 

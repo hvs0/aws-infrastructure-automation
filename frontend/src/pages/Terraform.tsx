@@ -17,7 +17,7 @@ export default function Terraform({ query }: { query: UseQueryResult<Inventory> 
             <div className="cards">
               <div className="card"><div className="card-value">{managed.length}</div><div className="card-label">Managed by Terraform</div></div>
               <div className="card"><div className="card-value">{unmanaged.length}</div><div className="card-label">Not managed (drift risk)</div></div>
-              <div className="card"><div className="card-value">{untagged.length}</div><div className="card-label">Type has no tags</div></div>
+              <div className="card"><div className="card-value">{untagged.length}</div><div className="card-label">Type not checked for tags</div></div>
               <div className="card"><div className="card-value">{pct}%</div><div className="card-label">Coverage of taggable resources</div></div>
             </div>
 

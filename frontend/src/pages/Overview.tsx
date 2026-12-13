@@ -1,6 +1,7 @@
 import type { UseQueryResult } from "@tanstack/react-query";
 import type { Inventory } from "../api";
 import { QueryBoundary } from "../components/States";
+import { SectionErrors } from "../components/Supporting";
 
 const LABELS: Record<string, string> = {
   vpc: "VPCs",
@@ -20,6 +21,7 @@ export default function Overview({ query }: { query: UseQueryResult<Inventory> }
         const max = Math.max(1, ...Object.values(d.counts));
         return (
           <section>
+            <SectionErrors errors={d.sectionErrors} />
             <div className="cards">
               <Card label="Total resources" value={total} />
               <Card label="Terraform-managed" value={d.terraform.managed} />

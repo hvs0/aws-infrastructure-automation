@@ -1,4 +1,4 @@
-﻿import { render, screen, fireEvent, within } from "@testing-library/react";
+import { render, screen, fireEvent, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import App from "./App";
@@ -115,6 +115,74 @@ describe("AWS dashboard data", () => {
     expect(within(diagram).getByText("orders-platform-vpc")).toBeInTheDocument();
     expect(within(diagram).getByText("public-a")).toBeInTheDocument();
     expect(within(diagram).getByText("app")).toBeInTheDocument();
+  });
+});
+
+describe("AWS dashboard failure and section states", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("shows an error when the response is not valid JSON", async () => {
+    mockFetch(() => Promise.resolve(new Response("<html>gateway</html>", { status: 200 })));
+    renderApp();
+    expect(await screen.findByRole("alert")).toHaveTextContent(/unexpected response shape/i);
+  });
+
+  it("shows an error when the network request fails", async () => {
+    mockFetch(() => Promise.reject(new TypeError("Failed to fetch")));
+    renderApp();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not reach the inventory API");
+  });
+
+  it("reports a failed section without hiding the rest of the inventory", async () => {
+    mockFetch(() => Promise.resolve(new Response(JSON.stringify({
+      ...sample,
+      s3Buckets: [],
+      iamRoles: [],
+      logGroups: [],
+      sectionErrors: { s3Buckets: "AccessDenied" },
+    }), { status: 200 })));
+    renderApp("/inventory");
+    expect(await screen.findByText("Some data could not be read")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("S3 buckets: AccessDenied");
+    expect(screen.getByText("Showing 4 of 4 resources")).toBeInTheDocument();
+  });
+
+  it("says a section was not reported rather than showing zero", async () => {
+    mockFetch(() => Promise.resolve(new Response(JSON.stringify(sample), { status: 200 })));
+    renderApp("/inventory");
+    await screen.findByText("Showing 4 of 4 resources");
+    expect(screen.getAllByText("Not reported by the API.")).toHaveLength(3);
+  });
+
+  it("renders storage, IAM and log rows from the API", async () => {
+    mockFetch(() => Promise.resolve(new Response(JSON.stringify({
+      ...sample,
+      s3Buckets: [{ name: "orders-platform-dashboard-1", region: "ap-southeast-1", createdAt: "2026-01-01T00:00:00Z", publicAccessBlock: "blocked", versioning: "Enabled", managedByTerraform: true }],
+      iamRoles: [{ name: "orders-platform-ec2-app", arn: "arn:aws:iam::1:role/orders-platform-ec2-app", createdAt: "2026-01-01T00:00:00Z", attachedPolicies: ["AmazonEC2ContainerRegistryReadOnly"], managedByTerraform: true }],
+      logGroups: [{ name: "/aws/lambda/orders-platform-inventory", retentionDays: 365, storedBytes: 2048 }],
+    }), { status: 200 })));
+    renderApp("/inventory");
+    expect(await screen.findByText("orders-platform-dashboard-1")).toBeInTheDocument();
+    expect(screen.getByText("AmazonEC2ContainerRegistryReadOnly")).toBeInTheDocument();
+    expect(screen.getByText("365 days")).toBeInTheDocument();
+  });
+
+  it("draws every instance in a subnet at its own position", async () => {
+    const two = {
+      ...sample,
+      resources: [
+        ...sample.resources,
+        { type: "ec2", id: "i-2", name: "worker", detail: "t3.micro", state: "running", vpcId: "vpc-1", subnetId: "subnet-1", managedByTerraform: true },
+      ],
+    };
+    mockFetch(() => Promise.resolve(new Response(JSON.stringify(two), { status: 200 })));
+    renderApp("/architecture");
+    const diagram = await screen.findByRole("img", { name: /network architecture/i });
+    const app = within(diagram).getByText("app").closest("g")!;
+    const worker = within(diagram).getByText("worker").closest("g")!;
+    expect(app.getAttribute("transform")).not.toEqual(worker.getAttribute("transform"));
   });
 });
 

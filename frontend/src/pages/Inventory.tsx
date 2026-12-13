@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import type { UseQueryResult } from "@tanstack/react-query";
 import type { Inventory as InventoryData, Resource, ResourceType } from "../api";
 import { QueryBoundary } from "../components/States";
+import Supporting from "../components/Supporting";
 
 const TYPES: { value: ResourceType | "all"; label: string }[] = [
   { value: "all", label: "All types" },
@@ -95,7 +96,7 @@ function InventoryTable(props: {
                   <td>
                     {r.managedByTerraform === true && <span className="pill ok">managed</span>}
                     {r.managedByTerraform === false && <span className="pill warn">not managed</span>}
-                    {r.managedByTerraform === null && <span className="pill muted-pill">not tagged</span>}
+                    {r.managedByTerraform === null && <span className="pill muted-pill">not checked</span>}
                   </td>
                 </tr>
               ))}
@@ -103,6 +104,8 @@ function InventoryTable(props: {
           </table>
         </div>
       )}
+
+      <Supporting data={data} />
     </section>
   );
 }
