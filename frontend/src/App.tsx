@@ -45,9 +45,6 @@ export default function App() {
         </Routes>
       </main>
 
-      <footer className="footer muted small">
-        Data comes from a read-only Lambda API (Describe and List calls only). No credentials are exposed in this page.
-      </footer>
     </div>
   );
 }
