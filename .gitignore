@@ -16,3 +16,11 @@ terraform/build/
 frontend/node_modules/
 frontend/dist/
 frontend/.env.local
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Frontend build and test output
+*.tsbuildinfo
