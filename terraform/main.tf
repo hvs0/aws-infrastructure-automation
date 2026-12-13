@@ -45,6 +45,10 @@ resource "aws_default_security_group" "locked" {
   vpc_id = aws_vpc.main.id
 }
 
+data "aws_ec2_managed_prefix_list" "cloudfront_origin" {
+  name = "com.amazonaws.global.cloudfront.origin-facing"
+}
+
 resource "aws_security_group" "app" {
   #checkov:skip=CKV_AWS_260:Public HTTP on port 80 is the point of the demo. The API is the only service listening there
   name        = "${var.name}-app"
@@ -65,6 +69,16 @@ resource "aws_security_group" "app" {
     to_port     = 80
     protocol    = "tcp"
     cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  # Origin for the CloudFront-fronted dashboard status API. Only CloudFront origin-facing
+  # addresses may reach it (AWS managed prefix list). Never 0.0.0.0/0.
+  ingress {
+    description     = "Dashboard status API origin from CloudFront only"
+    from_port       = 8080
+    to_port         = 8080
+    protocol        = "tcp"
+    prefix_list_ids = [data.aws_ec2_managed_prefix_list.cloudfront_origin.id]
   }
 
   # Egress is limited to what the instance needs: apt and the AWS CLI bundle (HTTP/HTTPS),
