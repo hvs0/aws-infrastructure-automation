@@ -1,0 +1,102 @@
+---
+# Configure the Terraform-created EC2 instance and run orders-api from ECR.
+# Secrets come from the control node's environment, never from files in git.
+- name: Deploy orders-api to EC2
+  hosts: app
+  become: true
+  vars:
+    aws_region: ap-southeast-1
+    ecr_registry: "049404128526.dkr.ecr.ap-southeast-1.amazonaws.com"
+    image: "{{ ecr_registry }}/orders-api:ec2-1.0.0"
+    container_name: orders-api
+    database_url: "{{ lookup('env', 'DATABASE_URL') }}"
+
+  pre_tasks:
+    - name: Fail early if DATABASE_URL is not set on the control node
+      ansible.builtin.assert:
+        that:
+          - database_url | length > 0
+        fail_msg: "Set DATABASE_URL in the environment before running this playbook."
+      run_once: true
+      delegate_to: localhost
+      become: false
+
+  tasks:
+    - name: Install Docker and unzip
+      ansible.builtin.apt:
+        name:
+          - docker.io
+          - unzip
+          - curl
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Download AWS CLI v2 installer
+      ansible.builtin.get_url:
+        url: https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip
+        dest: /tmp/awscliv2.zip
+        mode: "0644"
+      tags: [awscli]
+
+    - name: Unpack AWS CLI v2
+      ansible.builtin.unarchive:
+        src: /tmp/awscliv2.zip
+        dest: /tmp
+        remote_src: true
+        creates: /tmp/aws/install
+      tags: [awscli]
+
+    - name: Install AWS CLI v2
+      ansible.builtin.command: /tmp/aws/install --update
+      args:
+        creates: /usr/local/bin/aws
+      tags: [awscli]
+
+    - name: Start and enable Docker
+      ansible.builtin.systemd:
+        name: docker
+        state: started
+        enabled: true
+
+    - name: Allow the ubuntu user to run docker
+      ansible.builtin.user:
+        name: ubuntu
+        groups: docker
+        append: true
+
+    - name: Log in to ECR using the instance role (no static keys)
+      ansible.builtin.shell: >
+        set -o pipefail;
+        aws ecr get-login-password --region {{ aws_region }}
+        | docker login --username AWS --password-stdin {{ ecr_registry }}
+      args:
+        executable: /bin/bash
+      changed_when: true
+      no_log: true
+
+    - name: Pull the orders-api image
+      ansible.builtin.command: docker pull {{ image }}
+      register: pull
+      changed_when: "'Downloaded newer image' in pull.stdout"
+
+    - name: Run orders-api (replace the container if the image or config changed)
+      ansible.builtin.shell: >
+        docker rm -f {{ container_name }} >/dev/null 2>&1 || true;
+        docker run -d --name {{ container_name }} --restart unless-stopped
+        -p 80:8000 -e DATABASE_URL="$DATABASE_URL" {{ image }}
+      environment:
+        DATABASE_URL: "{{ database_url }}"
+      args:
+        executable: /bin/bash
+      changed_when: true
+      no_log: true
+
+    - name: Wait for the health endpoint on the instance
+      ansible.builtin.uri:
+        url: http://127.0.0.1/healthz
+        status_code: 200
+      register: health
+      retries: 12
+      delay: 5
+      until: health.status == 200
